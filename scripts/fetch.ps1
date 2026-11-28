@@ -34,7 +34,7 @@ function Gh-Base64($apiPath) {
     $b64 = gh api $apiPath --jq '.content' 2>$null
     if (-not $b64) { return $null }
     $clean = ([string]$b64) -replace '\s', ''
-    return [Convert]::FromBase64String($clean)
+    return ,([Convert]::FromBase64String($clean))
   }
   catch { return $null }
 }
@@ -44,8 +44,8 @@ function Iwr-Bytes($urls) {
     try {
       $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60 `
         -Headers @{ 'Accept' = 'application/vnd.github.raw'; 'User-Agent' = 'ai-hub-fetch' }
-      if ($r.Content -is [byte[]]) { return $r.Content }
-      return [System.Text.Encoding]::UTF8.GetBytes([string]$r.Content)
+      if ($r.Content -is [byte[]]) { return ,$r.Content }
+      return ,([System.Text.Encoding]::UTF8.GetBytes([string]$r.Content))
     }
     catch { continue }
   }
@@ -54,7 +54,7 @@ function Iwr-Bytes($urls) {
 
 function Get-RegistryJson {
   $bytes = Gh-Base64 "repos/$Repo/contents/registry.json?ref=$Ref"
-  if ($bytes) { return [System.Text.Encoding]::UTF8.GetString($bytes) }
+  if ($bytes) { return [System.Text.Encoding]::UTF8.GetString([byte[]]$bytes) }
 
   Info "gh 不可用或失败，回退 HTTP"
   $bytes = Iwr-Bytes @(
@@ -128,8 +128,8 @@ if ($Fetch) {
   Write-Host ("取用 {0}@{1}  ({2} 个文件) → {3}" -f $pkg.name, $pkg.version, @($pkg.files).Count, $outDir) -ForegroundColor Cyan
   $fail = 0
   foreach ($f in $pkg.files) {
-    $bytes = Get-PackageBytes $pkg.entry $f.path
-    if (-not $bytes) { Write-Host ("  FAIL  下载失败：{0}" -f $f.path) -ForegroundColor Red; $fail++; continue }
+    $bytes = [byte[]](Get-PackageBytes $pkg.entry $f.path)
+    if (-not $bytes -or $bytes.Length -eq 0) { Write-Host ("  FAIL  下载失败：{0}" -f $f.path) -ForegroundColor Red; $fail++; continue }
 
     $tmp = [System.IO.Path]::GetTempFileName()
     [System.IO.File]::WriteAllBytes($tmp, $bytes)
