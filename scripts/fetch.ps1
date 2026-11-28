@@ -78,9 +78,40 @@ function Get-RegistryJson {
   return $null
 }
 
+function Curl-Bytes($url) {
+  $tmp = [System.IO.Path]::GetTempFileName()
+  $cfg = [System.IO.Path]::GetTempFileName()
+  $tok = ''
+  if ($hasGh) { try { $tok = ([string](gh auth token 2>$null)).Trim() } catch { $tok = '' } }
+  $lines = @(
+    'silent',
+    'location',
+    'fail',
+    'max-time = 90',
+    "output = `"$tmp`"",
+    "url = `"$url`"",
+    'header = "Accept: application/vnd.github.raw"',
+    'header = "User-Agent: ai-hub-fetch"'
+  )
+  if ($tok) { $lines += "header = `"Authorization: Bearer $tok`"" }
+  [System.IO.File]::WriteAllLines($cfg, $lines, (New-Object System.Text.UTF8Encoding($false)))
+  try {
+    curl.exe -K $cfg 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $script:lastError = "curl exit $LASTEXITCODE"; return $null }
+    if ((Test-Path $tmp) -and (Get-Item $tmp).Length -gt 0) { return ,([System.IO.File]::ReadAllBytes($tmp)) }
+    $script:lastError = 'curl 返回空内容'
+    return $null
+  }
+  catch { $script:lastError = $_.Exception.Message; return $null }
+  finally { Remove-Item $cfg -Force -ErrorAction SilentlyContinue; Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+}
+
 function Get-PackageBytes($entryPath, $relPath) {
   for ($i = 1; $i -le 3; $i++) {
-    # 1) gh：contents 取 blob sha（必须 40 位十六进制，否则说明拿到的是错误 JSON）→ blobs 取 base64
+    # 1) curl（本机最稳）：直连 api.github.com
+    $bytes = Curl-Bytes "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref"
+    if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
+    # 2) gh base64 通道
     if ($hasGh) {
       try {
         $raw = gh api "repos/$Repo/contents/$entryPath/$relPath?ref=$Ref" --jq '.sha' 2>$null
@@ -89,17 +120,11 @@ function Get-PackageBytes($entryPath, $relPath) {
           $bytes = Gh-Bytes "repos/$Repo/git/blobs/$sha"
           if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
         }
-        else {
-          $head = $sha
-          if ($head.Length -gt 80) { $head = $head.Substring(0, 80) }
-          $script:lastError = "contents 未返回有效 sha：$head"
-        }
       }
       catch { $script:lastError = $_.Exception.Message }
     }
-    # 2) HTTP 回退
+    # 3) IWR 兜底
     $bytes = Iwr-Bytes @(
-      "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref",
       "https://raw.githubusercontent.com/$Repo/$Ref/$entryPath/$relPath"
     )
     if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
