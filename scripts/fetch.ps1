@@ -7,7 +7,8 @@
   pwsh scripts/fetch.ps1 -Fetch xiuxian-simulator -Dest D:\AI\got
 
 .NOTES
-  网络优先走 api.github.com（比 raw.githubusercontent.com 稳）；失败自动回退 raw。
+  下载优先走 gh（base64 通道，二进制安全、本机最稳）；无 gh 或失败时回退
+  Invoke-WebRequest（api.github.com → raw.githubusercontent.com）。
 #>
 [CmdletBinding()]
 param(
@@ -20,55 +21,72 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
 function Fail($msg) { Write-Host "FAIL  $msg" -ForegroundColor Red; exit 1 }
+function Info($msg) { Write-Host "INFO  $msg" -ForegroundColor Yellow }
 
-function Get-Registry {
-  $json = $null
+$hasGh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+
+function Gh-Base64($apiPath) {
+  if (-not $hasGh) { return $null }
   try {
-    $r = Invoke-WebRequest -Uri "https://api.github.com/repos/$Repo/contents/registry.json?ref=$Ref" `
-      -Headers @{ 'Accept' = 'application/vnd.github.raw'; 'User-Agent' = 'ai-hub-fetch' } -UseBasicParsing -TimeoutSec 30
-    $json = $r.Content
+    $b64 = gh api $apiPath --jq '.content' 2>$null
+    if (-not $b64) { return $null }
+    $clean = ([string]$b64) -replace '\s', ''
+    return [Convert]::FromBase64String($clean)
   }
-  catch { Write-Host "INFO  api.github.com 取 registry 失败，回退 raw：$($_.Exception.Message)" -ForegroundColor Yellow }
-
-  if (-not $json) {
-    $r = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Ref/registry.json" -UseBasicParsing -TimeoutSec 30
-    $json = $r.Content
-  }
-  if ($json -is [byte[]]) { $json = [System.Text.Encoding]::UTF8.GetString($json) }
-  return ($json | ConvertFrom-Json)
+  catch { return $null }
 }
 
-function Get-PackageFile($entryPath, $relPath, $sha) {
-  $uriApi = "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref"
-  $tmp = [System.IO.Path]::GetTempFileName()
-  $ok = $false
-  try {
-    $r = Invoke-WebRequest -Uri $uriApi -Headers @{ 'Accept' = 'application/vnd.github.raw'; 'User-Agent' = 'ai-hub-fetch' } -UseBasicParsing -TimeoutSec 60
-    if ($r.Content -is [byte[]]) { [System.IO.File]::WriteAllBytes($tmp, $r.Content) } else { [System.IO.File]::WriteAllText($tmp, $r.Content) }
-    $ok = $true
-  }
-  catch {
+function Iwr-Bytes($urls) {
+  foreach ($u in $urls) {
     try {
-      $r = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Ref/$entryPath/$relPath" -UseBasicParsing -TimeoutSec 60
-      if ($r.Content -is [byte[]]) { [System.IO.File]::WriteAllBytes($tmp, $r.Content) } else { [System.IO.File]::WriteAllText($tmp, $r.Content) }
-      $ok = $true
+      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60 `
+        -Headers @{ 'Accept' = 'application/vnd.github.raw'; 'User-Agent' = 'ai-hub-fetch' }
+      if ($r.Content -is [byte[]]) { return $r.Content }
+      return [System.Text.Encoding]::UTF8.GetBytes([string]$r.Content)
     }
-    catch { Write-Host "FAIL  下载失败：$relPath — $($_.Exception.Message)" -ForegroundColor Red }
+    catch { continue }
   }
-  if (-not $ok) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return $null }
-
-  $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
-  if ($sha -and $got -ne $sha.ToLower()) {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-    Write-Host "FAIL  sha256 不符，拒绝使用：$relPath (期望 $sha, 实得 $got)" -ForegroundColor Red
-    return $null
-  }
-  return $tmp
+  return $null
 }
 
-$reg = Get-Registry
-if (-not $reg) { Fail "读不到 registry.json" }
+function Get-RegistryJson {
+  $bytes = Gh-Base64 "repos/$Repo/contents/registry.json?ref=$Ref"
+  if ($bytes) { return [System.Text.Encoding]::UTF8.GetString($bytes) }
+
+  Info "gh 不可用或失败，回退 HTTP"
+  $bytes = Iwr-Bytes @(
+    "https://api.github.com/repos/$Repo/contents/registry.json?ref=$Ref",
+    "https://raw.githubusercontent.com/$Repo/$Ref/registry.json"
+  )
+  if (-not $bytes) { return $null }
+  return [System.Text.Encoding]::UTF8.GetString($bytes)
+}
+
+function Get-PackageBytes($entryPath, $relPath) {
+  # 1) gh：contents 取 blob sha → git/blobs 取 base64（二进制安全，不受 1MB 限制）
+  if ($hasGh) {
+    try {
+      $sha = ([string](gh api "repos/$Repo/contents/$entryPath/$relPath?ref=$Ref" --jq '.sha' 2>$null)).Trim()
+      if ($sha) {
+        $bytes = Gh-Base64 "repos/$Repo/git/blobs/$sha"
+        if ($bytes) { return $bytes }
+      }
+    }
+    catch { }
+  }
+  # 2) HTTP 回退
+  return Iwr-Bytes @(
+    "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref",
+    "https://raw.githubusercontent.com/$Repo/$Ref/$entryPath/$relPath"
+  )
+}
+
+$jsonText = Get-RegistryJson
+if (-not $jsonText) { Fail "读不到 registry.json（网络或仓库地址问题）" }
+$reg = $jsonText | ConvertFrom-Json
 
 # ---------- 搜索 ----------
 if ($Search -and -not $Fetch) {
@@ -101,22 +119,33 @@ if ($Fetch) {
     $cands += $p
   }
   if ($cands.Count -eq 0) { Fail "registry 里没有 $Fetch" }
-  $pkg = $cands[0]   # registry 已按 publishedAt 降序
+  $pkg = $cands[0]
 
-  $root = if ($Dest) { $Dest } else { (Get-Location).Path }
+  if ($Dest) { $root = $Dest } else { $root = (Get-Location).Path }
   $outDir = Join-Path $root (Join-Path $pkg.name $pkg.version)
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
   Write-Host ("取用 {0}@{1}  ({2} 个文件) → {3}" -f $pkg.name, $pkg.version, @($pkg.files).Count, $outDir) -ForegroundColor Cyan
   $fail = 0
   foreach ($f in $pkg.files) {
-    $tmp = Get-PackageFile $pkg.entry $f.path $f.sha256
-    if (-not $tmp) { $fail++; continue }
+    $bytes = Get-PackageBytes $pkg.entry $f.path
+    if (-not $bytes) { Write-Host ("  FAIL  下载失败：{0}" -f $f.path) -ForegroundColor Red; $fail++; continue }
+
+    $tmp = [System.IO.Path]::GetTempFileName()
+    [System.IO.File]::WriteAllBytes($tmp, $bytes)
+    $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
+    if ($f.sha256 -and $got -ne ([string]$f.sha256).ToLower()) {
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+      Write-Host ("  FAIL  sha256 不符，拒绝使用：{0}（期望 {1}，实得 {2}）" -f $f.path, $f.sha256, $got) -ForegroundColor Red
+      $fail++
+      continue
+    }
+
     $dst = Join-Path $outDir ($f.path -replace '/', '\')
     $dstDir = Split-Path -Parent $dst
     if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
     Move-Item -LiteralPath $tmp -Destination $dst -Force
-    Write-Host ("  OK  {0}  ({1} bytes)" -f $f.path, $f.bytes) -ForegroundColor Green
+    Write-Host ("  OK  {0}  ({1} bytes, sha256 ok)" -f $f.path, $f.bytes) -ForegroundColor Green
   }
 
   if ($fail -gt 0) { Fail "$fail 个文件未通过校验，包不完整，请勿使用" }
