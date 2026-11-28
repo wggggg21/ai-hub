@@ -109,12 +109,12 @@ function Curl-Bytes($url) {
 function Get-PackageBytes($entryPath, $relPath) {
   for ($i = 1; $i -le 3; $i++) {
     # 1) curl（本机最稳）：直连 api.github.com
-    $bytes = Curl-Bytes "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref"
+    $bytes = Curl-Bytes "https://api.github.com/repos/$Repo/contents/$entryPath/${relPath}?ref=$Ref"
     if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
     # 2) gh base64 通道
     if ($hasGh) {
       try {
-        $raw = gh api "repos/$Repo/contents/$entryPath/$relPath?ref=$Ref" --jq '.sha' 2>$null
+        $raw = gh api "repos/$Repo/contents/$entryPath/${relPath}?ref=$Ref" --jq '.sha' 2>$null
         $sha = ([string]$raw).Trim()
         if ($sha -match '^[0-9a-fA-F]{40}$') {
           $bytes = Gh-Bytes "repos/$Repo/git/blobs/$sha"
