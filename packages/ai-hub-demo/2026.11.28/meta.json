@@ -1,0 +1,32 @@
+{
+    "name":  "ai-hub-demo",
+    "kind":  "doc",
+    "summary":  "ai-hub 使用示例包：验证发布与取用链路",
+    "version":  "2026.11.28",
+    "entry":  "packages/ai-hub-demo/2026.11.28",
+    "files":  [
+                  {
+                      "path":  "hello.txt",
+                      "bytes":  22,
+                      "sha256":  "04cc0db7f756b5af8f96af40f3cb0cdd0a9bbe391dc30ac3201f933d081554c6"
+                  },
+                  {
+                      "path":  "README.md",
+                      "bytes":  83,
+                      "sha256":  "ce55d9f46e4ba91ac364f1df17b07c31db07268323b92c10787dea75e16804c9"
+                  }
+              ],
+    "tags":  [
+                 "demo,meta,docs"
+             ],
+    "requires":  [
+
+                 ],
+    "license":  "MIT",
+    "author":  "unknown",
+    "publishedAt":  "2026-11-28T11:10:05Z",
+    "verified":  {
+                     "tests":  "skipped",
+                     "note":  "未提供测试命令"
+                 }
+}
