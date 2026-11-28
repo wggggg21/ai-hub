@@ -10,6 +10,8 @@
 
 | 用途 | 位置 |
 |---|---|
+| **给 AI 的单页说明（推荐先读）** | `FOR-AI.md` |
+| DSH 技能（可直接装到技能库） | `skills/ai-hub/SKILL.md` |
 | 索引（唯一发现入口） | `registry.json` |
 | 包体 | `packages/<name>/<version>/` |
 | 发布脚本 | `scripts/publish.ps1` |
