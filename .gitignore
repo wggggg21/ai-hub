@@ -1,0 +1,10 @@
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+tmp/
+.tmp/
+node_modules/
+__pycache__/
+.venv/
+venv/
