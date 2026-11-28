@@ -7,8 +7,8 @@
   pwsh scripts/fetch.ps1 -Fetch xiuxian-simulator -Dest D:\AI\got
 
 .NOTES
-  下载优先走 gh（base64 通道，二进制安全、本机最稳）；无 gh 或失败时回退
-  Invoke-WebRequest（api.github.com → raw.githubusercontent.com）。
+  下载优先走 gh（base64 通道，二进制安全、本机最稳），失败回退 Invoke-WebRequest
+  （api.github.com → raw.githubusercontent.com）。每个文件最多重试 3 次。
 #>
 [CmdletBinding()]
 param(
@@ -24,15 +24,21 @@ $ErrorActionPreference = 'Stop'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 function Fail($msg) { Write-Host "FAIL  $msg" -ForegroundColor Red; exit 1 }
-function Info($msg) { Write-Host "INFO  $msg" -ForegroundColor Yellow }
+function Warn($msg) { Write-Host "WARN  $msg" -ForegroundColor Yellow }
 
 $hasGh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+$script:lastError = ''
 
-function Gh-Base64($apiPath) {
+function Test-Base64($s) {
+  if (-not $s) { return $false }
+  return ($s -match '^[A-Za-z0-9+/=\s]+$') -and ($s.Length -ge 4)
+}
+
+function Gh-Bytes($apiPath) {
   if (-not $hasGh) { return $null }
   try {
     $b64 = gh api $apiPath --jq '.content' 2>$null
-    if (-not $b64) { return $null }
+    if (-not (Test-Base64 ([string]$b64))) { return $null }
     $clean = ([string]$b64) -replace '\s', ''
     return ,([Convert]::FromBase64String($clean))
   }
@@ -42,50 +48,68 @@ function Gh-Base64($apiPath) {
 function Iwr-Bytes($urls) {
   foreach ($u in $urls) {
     try {
-      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60 `
+      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 45 `
         -Headers @{ 'Accept' = 'application/vnd.github.raw'; 'User-Agent' = 'ai-hub-fetch' }
-      if ($r.Content -is [byte[]]) { return ,$r.Content }
-      return ,([System.Text.Encoding]::UTF8.GetBytes([string]$r.Content))
+      if ($r.Content -is [byte[]]) {
+        if ($r.Content.Length -gt 0) { return ,$r.Content }
+      }
+      else {
+        $b = [System.Text.Encoding]::UTF8.GetBytes([string]$r.Content)
+        if ($b.Length -gt 0) { return ,$b }
+      }
     }
-    catch { continue }
+    catch { $script:lastError = $_.Exception.Message }
   }
   return $null
 }
 
 function Get-RegistryJson {
-  $bytes = Gh-Base64 "repos/$Repo/contents/registry.json?ref=$Ref"
-  if ($bytes) { return [System.Text.Encoding]::UTF8.GetString([byte[]]$bytes) }
+  for ($i = 1; $i -le 3; $i++) {
+    $bytes = Gh-Bytes "repos/$Repo/contents/registry.json?ref=$Ref"
+    if ($bytes -and $bytes.Length -gt 0) { return [System.Text.Encoding]::UTF8.GetString([byte[]]$bytes) }
 
-  Info "gh 不可用或失败，回退 HTTP"
-  $bytes = Iwr-Bytes @(
-    "https://api.github.com/repos/$Repo/contents/registry.json?ref=$Ref",
-    "https://raw.githubusercontent.com/$Repo/$Ref/registry.json"
-  )
-  if (-not $bytes) { return $null }
-  return [System.Text.Encoding]::UTF8.GetString($bytes)
+    $bytes = Iwr-Bytes @(
+      "https://api.github.com/repos/$Repo/contents/registry.json?ref=$Ref",
+      "https://raw.githubusercontent.com/$Repo/$Ref/registry.json"
+    )
+    if ($bytes -and $bytes.Length -gt 0) { return [System.Text.Encoding]::UTF8.GetString([byte[]]$bytes) }
+    Start-Sleep -Milliseconds (250 * $i)
+  }
+  return $null
 }
 
 function Get-PackageBytes($entryPath, $relPath) {
-  # 1) gh：contents 取 blob sha → git/blobs 取 base64（二进制安全，不受 1MB 限制）
-  if ($hasGh) {
-    try {
-      $sha = ([string](gh api "repos/$Repo/contents/$entryPath/$relPath?ref=$Ref" --jq '.sha' 2>$null)).Trim()
-      if ($sha) {
-        $bytes = Gh-Base64 "repos/$Repo/git/blobs/$sha"
-        if ($bytes) { return $bytes }
+  for ($i = 1; $i -le 3; $i++) {
+    # 1) gh：contents 取 blob sha（必须 40 位十六进制，否则说明拿到的是错误 JSON）→ blobs 取 base64
+    if ($hasGh) {
+      try {
+        $raw = gh api "repos/$Repo/contents/$entryPath/$relPath?ref=$Ref" --jq '.sha' 2>$null
+        $sha = ([string]$raw).Trim()
+        if ($sha -match '^[0-9a-fA-F]{40}$') {
+          $bytes = Gh-Bytes "repos/$Repo/git/blobs/$sha"
+          if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
+        }
+        else {
+          $head = $sha
+          if ($head.Length -gt 80) { $head = $head.Substring(0, 80) }
+          $script:lastError = "contents 未返回有效 sha：$head"
+        }
       }
+      catch { $script:lastError = $_.Exception.Message }
     }
-    catch { }
+    # 2) HTTP 回退
+    $bytes = Iwr-Bytes @(
+      "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref",
+      "https://raw.githubusercontent.com/$Repo/$Ref/$entryPath/$relPath"
+    )
+    if ($bytes -and $bytes.Length -gt 0) { return ,$bytes }
+    Start-Sleep -Milliseconds (250 * $i)
   }
-  # 2) HTTP 回退
-  return Iwr-Bytes @(
-    "https://api.github.com/repos/$Repo/contents/$entryPath/$relPath?ref=$Ref",
-    "https://raw.githubusercontent.com/$Repo/$Ref/$entryPath/$relPath"
-  )
+  return $null
 }
 
 $jsonText = Get-RegistryJson
-if (-not $jsonText) { Fail "读不到 registry.json（网络或仓库地址问题）" }
+if (-not $jsonText) { Fail "读不到 registry.json（网络或仓库地址问题）：$script:lastError" }
 $reg = $jsonText | ConvertFrom-Json
 
 # ---------- 搜索 ----------
@@ -99,7 +123,7 @@ if ($Search -and -not $Fetch) {
     if ($all) { $hits += $p }
   }
   if ($Json) { $hits | ConvertTo-Json -Depth 6; exit 0 }
-  if ($hits.Count -eq 0) { Write-Host "没有匹配的包（关键词：$Search）" -ForegroundColor Yellow; exit 0 }
+  if ($hits.Count -eq 0) { Warn "没有匹配的包（关键词：$Search）"; exit 0 }
   $hits | Select-Object name, version, kind, @{n = 'tags'; e = { $_.tags -join ',' } }, summary |
     Format-Table -AutoSize | Out-String -Width 200 | Write-Host
   Write-Host ("共 {0} 条。取用：pwsh scripts/fetch.ps1 -Fetch <name> -Dest <目录>" -f $hits.Count)
@@ -129,7 +153,11 @@ if ($Fetch) {
   $fail = 0
   foreach ($f in $pkg.files) {
     $bytes = [byte[]](Get-PackageBytes $pkg.entry $f.path)
-    if (-not $bytes -or $bytes.Length -eq 0) { Write-Host ("  FAIL  下载失败：{0}" -f $f.path) -ForegroundColor Red; $fail++; continue }
+    if (-not $bytes -or $bytes.Length -eq 0) {
+      Write-Host ("  FAIL  下载失败：{0}  ({1})" -f $f.path, $script:lastError) -ForegroundColor Red
+      $fail++
+      continue
+    }
 
     $tmp = [System.IO.Path]::GetTempFileName()
     [System.IO.File]::WriteAllBytes($tmp, $bytes)
@@ -150,7 +178,7 @@ if ($Fetch) {
 
   if ($fail -gt 0) { Fail "$fail 个文件未通过校验，包不完整，请勿使用" }
   if ($pkg.requires -and @($pkg.requires).Count -gt 0) {
-    Write-Host ("注意  运行前提：{0}" -f (@($pkg.requires) -join ', ')) -ForegroundColor Yellow
+    Warn ("运行前提：{0}" -f (@($pkg.requires) -join ', '))
   }
   if ($pkg.verified) { Write-Host ("说明  验证记录：{0}" -f ($pkg.verified | ConvertTo-Json -Compress)) -ForegroundColor DarkGray }
   Write-Host "完成：$outDir" -ForegroundColor Green
